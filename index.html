@@ -193,12 +193,17 @@
     <div class="lower">
       <section class="card panel">
         <h3>Station health</h3>
+        <div class="health-row"><span>Station</span><span id="hStation">–</span></div>
+        <div class="health-row"><span>Last contact</span><span id="hContact">–</span></div>
         <div class="health-row"><span>Data completeness</span><span id="hComplete">–</span></div>
         <div class="bar"><i id="hBar"></i></div>
         <div class="health-row"><span>Missing 5-min readings</span><span id="hGaps">–</span></div>
         <div class="health-row"><span>Station restarts</span><span id="hRestarts">–</span></div>
         <div class="health-row"><span>Wi-Fi signal</span><span id="hSignal">–</span></div>
         <div class="health-row"><span>Sensor status</span><span id="hSensor">–</span></div>
+        <div class="health-row"><span>Clock (RTC)</span><span id="hClock">–</span></div>
+        <div class="health-row"><span>microSD logging</span><span id="hSd">–</span></div>
+        <div class="health-row"><span>Uptime since restart</span><span id="hUptime">–</span></div>
       </section>
       <section class="card panel">
         <h3>Latest readings</h3>
@@ -231,7 +236,8 @@ const DATA_URL = "https://script.google.com/macros/s/AKfycbzQkMj-15oad6H9l4ThRIz
 const REFRESH_MS = 5 * 60 * 1000;
 const STEP = 5 * 60 * 1000;          // sampling interval
 const PHT = 8 * 3600 * 1000;         // UTC+8
-let hours = 24, lastRows = [], charts = {};
+const ONLINE_MIN = 12;               // heartbeat every 5 min; online if heard within 12 min
+let hours = 24, lastRows = [], lastStation = null, charts = {};
 
 const $ = id => document.getElementById(id);
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -331,15 +337,66 @@ function setDelta(id, now, before, digits, unit) {
   el.textContent = `${sign}${d.toFixed(digits)} ${unit} / 1 h`;
 }
 
-function setStatus(latest) {
-  const pill = $("pill");
-  if (!latest) { pill.className = "pill bad"; $("pillText").textContent = "No data yet"; return; }
-  const age = (Date.now() - latest.ms) / 60000;
-  if (age <= 12) { pill.className = "pill ok"; $("pillText").textContent = "Live"; }
-  else if (age <= 60) { pill.className = "pill warn"; $("pillText").textContent = "Delayed"; }
-  else { pill.className = "pill bad"; $("pillText").textContent = "Offline"; }
-  const mins = Math.max(0, Math.round(age));
-  $("statusMeta").textContent = `Last reading ${fmtTime(latest.ms, true)} · ${mins} min ago`;
+function agoText(min) {
+  if (min === null || !isFinite(min)) return "–";
+  if (min < 1) return "just now";
+  if (min < 60) return `${Math.round(min)} min ago`;
+  if (min < 48 * 60) return `${(min / 60).toFixed(1)} h ago`;
+  return `${Math.round(min / 1440)} days ago`;
+}
+function ageMin(ms) { return isFinite(ms) ? Math.max(0, (Date.now() - ms) / 60000) : null; }
+
+// Why the station is online but no new reading is arriving.
+function waitingReason(s) {
+  if (!s) return "";
+  if (s.acquisition === "STOPPED") return "logging is stopped (STOP command)";
+  if (s.mode === "BENCH") return "bench mode: readings are not uploaded";
+  if (s.rtc === "MISSING") return "clock module not detected";
+  if (s.rtc === "TIME_NOT_SET") return "waiting for the clock to be set (needs internet time)";
+  if (s.sd && s.sd !== "READY") return "microSD card not ready";
+  if (s.queue > 0) return `${s.queue} reading(s) waiting to upload`;
+  return "next reading at the next 5-minute mark";
+}
+
+function setStatus(latest, station) {
+  const pill = $("pill"), text = $("pillText"), meta = $("statusMeta");
+  const dataMs = latest ? latest.ms : NaN;
+  const seenMs = station ? Date.parse(station.received) : NaN;
+  const dataAge = ageMin(dataMs), seenAge = ageMin(seenMs);
+  const contactMs = Math.max(isFinite(dataMs) ? dataMs : -Infinity, isFinite(seenMs) ? seenMs : -Infinity);
+  const contactAge = isFinite(contactMs) ? ageMin(contactMs) : null;
+
+  if (dataAge !== null && dataAge <= ONLINE_MIN) {
+    pill.className = "pill ok"; text.textContent = "Live";
+    meta.textContent = `Last reading ${fmtTime(dataMs, true)} · ${agoText(dataAge)}`;
+  } else if (seenAge !== null && seenAge <= ONLINE_MIN) {
+    pill.className = "pill warn"; text.textContent = "Online · no new readings";
+    meta.textContent = `Station online (${agoText(seenAge)}) · ${waitingReason(station)}`;
+  } else if (contactAge !== null) {
+    if (contactAge <= 60) { pill.className = "pill warn"; text.textContent = "Delayed"; }
+    else { pill.className = "pill bad"; text.textContent = "Offline"; }
+    meta.textContent = `Last contact ${fmtTime(contactMs, true)} · ${agoText(contactAge)}`;
+  } else {
+    pill.className = "pill bad"; text.textContent = "No data yet";
+    meta.textContent = "Waiting for the station's first report";
+  }
+
+  // Station health rows that depend on time (refreshed every minute).
+  const online = (seenAge !== null && seenAge <= ONLINE_MIN) || (dataAge !== null && dataAge <= ONLINE_MIN);
+  const hs = $("hStation");
+  hs.textContent = contactAge === null ? "–" : online ? "Online" : "Offline";
+  hs.className = contactAge === null ? "" : online ? "status-ok" : "status-other";
+  $("hContact").textContent = contactAge === null ? "–" : `${fmtTime(contactMs, true)} (${agoText(contactAge)})`;
+}
+
+function fmtUptime(sec) {
+  if (!isFinite(sec)) return "–";
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : m ? `${m} min` : "under 1 min";
+}
+function setHealthText(id, text, good) {
+  const el = $(id); el.textContent = text;
+  el.className = text === "–" ? "" : good ? "status-ok" : "status-other";
 }
 
 function signalText(rssi) {
@@ -348,10 +405,11 @@ function signalText(rssi) {
   return `${q} (${rssi} dBm)`;
 }
 
-function render(rows) {
+function render(rows, station) {
   lastRows = rows;
+  lastStation = station || null;
   const latest = rows[rows.length - 1];
-  setStatus(latest);
+  setStatus(latest, lastStation);
 
   const grid = toGrid(rows);
   const series = key => grid.map(g => ({ x: g.t, y: g.r && g.r[key] !== null ? g.r[key] : null }));
@@ -401,10 +459,24 @@ function render(rows) {
   $("hGaps").textContent = grid.length ? `${gaps} of ${grid.length}` : "–";
   const boots = new Set(rows.map(r => r.boot).filter(Boolean));
   $("hRestarts").textContent = boots.size ? String(Math.max(0, boots.size - 1)) : "–";
-  $("hSignal").textContent = latest ? signalText(latest.rssi) : "–";
-  if (latest) {
-    const el = $("hSensor"); el.textContent = latest.status || "–";
-    el.className = latest.status === "OK" ? "status-ok" : "status-other";
+  const st = lastStation;
+  const stationRecent = st && ageMin(Date.parse(st.received)) <= ONLINE_MIN;
+  const rssi = stationRecent && isFinite(st.rssi) && st.rssi !== 0 ? st.rssi : (latest ? latest.rssi : null);
+  $("hSignal").textContent = signalText(rssi);
+  const latestFresh = latest && ageMin(latest.ms) <= ONLINE_MIN;
+  if (latest && (latestFresh || !stationRecent)) {
+    setHealthText("hSensor", latest.status || "–", latest.status === "OK");
+  } else if (st && st.bme) {
+    setHealthText("hSensor", st.bme === "READY" ? "Ready" : "Not detected", st.bme === "READY");
+  }
+  if (st) {
+    const clock = st.rtc === "OK" ? (st.ntp === "SYNCED" ? "Set (internet time)" : "Set")
+                : st.rtc === "TIME_NOT_SET" ? "Not set yet" : st.rtc === "MISSING" ? "Not detected" : "–";
+    setHealthText("hClock", clock, st.rtc === "OK");
+    const sd = st.sd === "READY" ? (st.logging ? "Ready · logging" : "Ready · paused")
+             : st.sd === "CSV_FAULT" ? "File fault" : st.sd === "MISSING" ? "Card not detected" : st.sd ? "Not ready" : "–";
+    setHealthText("hSd", sd, st.sd === "READY" && st.logging);
+    $("hUptime").textContent = fmtUptime(Number(st.uptime_s));
   }
 
   // Latest readings table (built with textContent only)
@@ -431,7 +503,7 @@ async function load() {
       .map(r => Object.assign({}, r, { ms: Date.parse(r.t) }))
       .filter(r => isFinite(r.ms))
       .sort((a, b) => a.ms - b.ms);
-    render(rows);
+    render(rows, data.station);
     notice.style.display = "none";
   } catch (e) {
     notice.textContent = "Could not load station data. The page will try again automatically. (" + e.message + ")";
@@ -470,6 +542,8 @@ $("download").addEventListener("click", downloadCsv);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 load();
 setInterval(load, REFRESH_MS);
+// Keep "x min ago" and Online/Offline current between data refreshes.
+setInterval(() => { if (lastRows.length || lastStation) setStatus(lastRows[lastRows.length - 1], lastStation); }, 60 * 1000);
 </script>
 </body>
 </html>
