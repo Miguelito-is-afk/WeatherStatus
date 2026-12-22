@@ -47,6 +47,7 @@
   @keyframes pulse { 50% { opacity: .35; } }
   @media (prefers-reduced-motion: reduce) { .pill.ok .dot { animation: none; } }
   .status-meta { color: var(--muted); font-size: 13px; text-align: right; }
+  .next-meta { color: var(--ink-2); font-weight: 600; font-variant-numeric: tabular-nums; }
 
   main { padding: 24px 0 40px; }
   .section-title { font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin: 0 0 12px; }
@@ -132,6 +133,8 @@
     <div>
       <div id="pill" class="pill"><span class="dot"></span><span id="pillText">Connecting…</span></div>
       <div class="status-meta" id="statusMeta">&nbsp;</div>
+      <div class="status-meta next-meta" id="nextMeta">&nbsp;</div>
+      <div class="status-meta" id="refreshMeta">&nbsp;</div>
     </div>
   </div>
 </div>
@@ -233,11 +236,12 @@
 <script>
 // Apps Script web app URL (ends in /exec). Read-only; safe to publish.
 const DATA_URL = "https://script.google.com/macros/s/AKfycbzQkMj-15oad6H9l4ThRIz3ynugRi2MoGAb1p8yv14YOU5swvQeRAw4oI2zyfpC0wkmlg/exec";
-const REFRESH_MS = 5 * 60 * 1000;
+const REFRESH_MS = 30 * 1000;        // automatic data refresh (the station saves every 5 min)
 const STEP = 5 * 60 * 1000;          // sampling interval
 const PHT = 8 * 3600 * 1000;         // UTC+8
 const ONLINE_MIN = 12;               // heartbeat every 5 min; online if heard within 12 min
 let hours = 24, lastRows = [], lastStation = null, charts = {};
+let lastFetchMs = 0, nextFetchMs = 0, loading = false, lastLoadOk = false;
 
 const $ = id => document.getElementById(id);
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -339,7 +343,7 @@ function setDelta(id, now, before, digits, unit) {
 
 function agoText(min) {
   if (min === null || !isFinite(min)) return "–";
-  if (min < 1) return "just now";
+  if (min < 1) return `${Math.max(0, Math.floor(min * 60))} s ago`;
   if (min < 60) return `${Math.round(min)} min ago`;
   if (min < 48 * 60) return `${(min / 60).toFixed(1)} h ago`;
   return `${Math.round(min / 1440)} days ago`;
@@ -494,6 +498,9 @@ function render(rows, station) {
 }
 
 async function load() {
+  if (loading) return;
+  loading = true;
+  nextFetchMs = Date.now() + REFRESH_MS;
   const notice = $("notice");
   try {
     const res = await fetch(`${DATA_URL}?hours=${hours}`, { cache: "no-store" });
@@ -505,11 +512,61 @@ async function load() {
       .sort((a, b) => a.ms - b.ms);
     render(rows, data.station);
     notice.style.display = "none";
+    lastFetchMs = Date.now(); lastLoadOk = true;
   } catch (e) {
+    lastLoadOk = false;
     notice.textContent = "Could not load station data. The page will try again automatically. (" + e.message + ")";
     notice.style.display = "block";
     if (!lastRows.length) { $("pill").className = "pill bad"; $("pillText").textContent = "Unavailable"; }
+  } finally {
+    loading = false;
+    nextFetchMs = Date.now() + REFRESH_MS;
+    updateRefreshMeta();
+    updateNextMeta();
   }
+}
+
+// Next 5-minute reading: the station samples at :00, :05, :10 ... (PHT) and
+// uploads a few seconds later; this page picks it up within 30 s.
+function countdown(ms) {
+  const sec = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+}
+function updateNextMeta() {
+  const el = $("nextMeta");
+  const now = Date.now();
+  const latest = lastRows[lastRows.length - 1];
+  const st = lastStation;
+  const dataAge = latest ? ageMin(latest.ms) : null;
+  const seenAge = st ? ageMin(Date.parse(st.received)) : null;
+  const live = dataAge !== null && dataAge <= ONLINE_MIN;
+  const online = live || (seenAge !== null && seenAge <= ONLINE_MIN);
+
+  if (!online) {
+    el.textContent = (latest || st) ? "Next reading: when the station is back online" : "";
+    return;
+  }
+  if (!live && st && st.logging === false) {
+    el.textContent = `Next reading: paused – ${waitingReason(st)}`;
+    return;
+  }
+  const slotNow = Math.floor(now / STEP) * STEP;      // the most recent 5-min mark
+  const nextSlot = slotNow + STEP;
+  const haveCurrent = latest && latest.ms >= slotNow - 30 * 1000;
+  if (!haveCurrent && now - slotNow < 2 * 60 * 1000) {
+    el.textContent = `Reading for ${fmtTime(slotNow, false)} is due now – arriving shortly…`;
+    return;
+  }
+  el.textContent = `Next reading at ${fmtTime(nextSlot, false)} · in ${countdown(nextSlot - now)}`;
+}
+
+function updateRefreshMeta() {
+  const el = $("refreshMeta");
+  if (loading) { el.textContent = "Checking for new data…"; return; }
+  const next = Math.max(0, Math.ceil((nextFetchMs - Date.now()) / 1000));
+  const since = lastFetchMs ? Math.floor((Date.now() - lastFetchMs) / 1000) : null;
+  const updated = since === null ? "Not updated yet" : `Updated ${since} s ago`;
+  el.textContent = `${lastLoadOk ? updated : "Last check failed"} · next check in ${next} s`;
 }
 
 function downloadCsv() {
@@ -541,9 +598,15 @@ $("range").addEventListener("click", e => {
 $("download").addEventListener("click", downloadCsv);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 load();
-setInterval(load, REFRESH_MS);
-// Keep "x min ago" and Online/Offline current between data refreshes.
-setInterval(() => { if (lastRows.length || lastStation) setStatus(lastRows[lastRows.length - 1], lastStation); }, 60 * 1000);
+// Every second: update the "x s ago" texts; fetch new data every 30 s.
+// Paused while the tab is hidden; reloads as soon as you come back.
+setInterval(() => {
+  if (document.hidden) return;
+  if (lastRows.length || lastStation) setStatus(lastRows[lastRows.length - 1], lastStation);
+  if (!loading && Date.now() >= nextFetchMs) load();
+  updateRefreshMeta();
+  updateNextMeta();
+}, 1000);
 </script>
 </body>
 </html>
